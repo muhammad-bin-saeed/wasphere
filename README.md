@@ -197,6 +197,7 @@ Then open **http://localhost:3004**, register the first (admin) account, and in 
 
 ```bash
 pnpm install
+# copy .env.example to .env in each folder under packages/ and fill in the secrets
 docker compose -f docker-compose.dev.yml up -d   # Postgres only
 pnpm prisma:migrate
 pnpm dev                                          # all three packages
