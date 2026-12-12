@@ -99,15 +99,20 @@ export function sanitizeMessage(msg: proto.IWebMessageInfo | null | undefined): 
     senderLid?: string | null;
     participantPn?: string | null;
     participantLid?: string | null;
+    remoteJidAlt?: string | null;
+    participantAlt?: string | null;
   }) | undefined;
+  // Baileys 7 carries the phone-number JID in remoteJidAlt / participantAlt
+  // (6.x used senderPn / participantPn).
+  const asPn = (jid?: string | null) => (jid?.endsWith('@s.whatsapp.net') ? jid : undefined);
   const key: SanitizedKey = {
     remoteJid: msg.key?.remoteJid,
     fromMe: msg.key?.fromMe,
     id: msg.key?.id,
     participant: msg.key?.participant,
-    senderPn: k?.senderPn,
+    senderPn: k?.senderPn ?? asPn(k?.remoteJidAlt),
     senderLid: k?.senderLid,
-    participantPn: k?.participantPn,
+    participantPn: k?.participantPn ?? asPn(k?.participantAlt),
     participantLid: k?.participantLid,
   };
 

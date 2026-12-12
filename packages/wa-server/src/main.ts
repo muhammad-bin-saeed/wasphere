@@ -11,6 +11,13 @@ import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { apiReference } from '@scalar/nestjs-api-reference';
 import helmet from 'helmet';
 
+// Local test patch (not upstream): Baileys 6.7.21 can reject a retry request
+// for an undecryptable group message with 'bad-request', and the unhandled
+// rejection kills the whole server. Log it and keep running.
+process.on('unhandledRejection', (reason) => {
+  console.error('[WA Server] unhandled rejection (kept running):', reason instanceof Error ? reason.message : reason);
+});
+
 // Parse CLI args: --port 3001 and validate docs env vars
 function validateDocsEnv(): void {
   const basicUser = process.env.DOCS_BASIC_AUTH_USER;

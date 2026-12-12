@@ -1,3 +1,5 @@
+import { readFileSync as _readFile, writeFileSync as _writeFile } from 'fs';
+import { createHash as _pollHash } from 'crypto';
 import * as https from 'https';
 import * as net from 'net';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -17,7 +19,9 @@ import makeWASocket, {
   getKeyAuthor,
   jidNormalizedUser,
   downloadMediaMessage,
+  normalizeMessageContent,
 } from '@whiskeysockets/baileys';
+import { isIgnoredIncoming } from './incoming-filter';
 import { Boom } from '@hapi/boom';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -95,6 +99,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
   // Eviction: when size reaches 100, delete the oldest inserted key before inserting the new one.
   private readonly messageCache = new Map<string, Map<string, proto.IWebMessageInfo>>();
   private readonly MESSAGE_CACHE_LIMIT = 100;
+  // Polls are kept separately (and on disk): a vote can arrive hours later, long
+  // after the 100-message cache has dropped the poll, and after a restart.
+  private readonly POLL_STORE_LIMIT = 2000;
+  private readonly pollStoreFile = `${process.cwd()}/poll-store.json`;
+  private pollStore?: Map<string, proto.IWebMessageInfo>;
   private readonly qrMeta = new Map<string, { generatedAt: Date }>();
   // Profile-picture URL cache keyed by `${sessionId}:${jid}`. WhatsApp pic URLs
   // are temporary, so entries are refreshed after AVATAR_TTL_MS. A null url is
@@ -166,6 +175,41 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       cache.delete(cache.keys().next().value as string);
     }
     cache.set(msg.key.id, msg);
+    this.rememberPoll(sessionId, msg);
+  }
+
+  private polls(): Map<string, proto.IWebMessageInfo> {
+    if (!this.pollStore) {
+      this.pollStore = new Map();
+      try {
+        const saved: Array<[string, string]> = JSON.parse(_readFile(this.pollStoreFile, 'utf8'));
+        for (const [k, v] of saved) {
+          this.pollStore.set(k, proto.WebMessageInfo.decode(Buffer.from(v, 'base64')));
+        }
+      } catch {
+        // no saved polls yet
+      }
+    }
+    return this.pollStore;
+  }
+
+  private rememberPoll(sessionId: string, msg: proto.IWebMessageInfo) {
+    const m = msg.message;
+    if (!m || !(m.pollCreationMessage || m.pollCreationMessageV2 || m.pollCreationMessageV3)) return;
+    if (!m.messageContextInfo?.messageSecret) return;
+    const store = this.polls();
+    store.set(`${sessionId}:${msg.key!.id}`, msg);
+    while (store.size > this.POLL_STORE_LIMIT) store.delete(store.keys().next().value as string);
+    try {
+      const out = [...store].map(([k, v]) => [
+        k,
+        Buffer.from(proto.WebMessageInfo.encode(v as proto.WebMessageInfo).finish()).toString('base64'),
+      ]);
+      // holds poll decryption secrets: owner-only file
+      _writeFile(this.pollStoreFile, JSON.stringify(out), { mode: 0o600 });
+    } catch (e) {
+      console.warn(`[PollVote] could not save poll store: ${String(e)}`);
+    }
   }
 
   private getSocket(sessionId: string): WASocket {
@@ -587,6 +631,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
       if (!config.receive_enabled) continue; // early exit — webhook not fired
 
+      // Per-session filter. Runs before auto-read so ignored chats stay unread.
+      const innerType = getContentType(normalizeMessageContent(msg.message) || {});
+      if (isIgnoredIncoming(config, msg.key.remoteJid, innerType)) continue;
+
       if (config.auto_read_on_receive) {
         const sock = this.sessions.get(sessionId);
         if (sock) {
@@ -618,11 +666,14 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       // LID addressing: remoteJid may be an opaque "<id>@lid". The real phone
       // number (PN) is on key.senderPn. Forward both so the dashboard resolves
       // the true number for display + as the reply target.
+      // Baileys 7 moved the PN to key.remoteJidAlt (6.x used key.senderPn).
       const lidKey = msg.key as typeof msg.key & {
         senderPn?: string | null;
         senderLid?: string | null;
+        remoteJidAlt?: string | null;
       };
-      const senderPn = lidKey.senderPn ?? null;
+      const altPn = lidKey.remoteJidAlt?.endsWith('@s.whatsapp.net') ? lidKey.remoteJidAlt : null;
+      const senderPn = lidKey.senderPn ?? altPn ?? null;
 
       const senderJid = senderPn ?? msg.key.remoteJid ?? '';
       const avatarUrl = await this.getAvatarUrl(sessionId, senderJid);
@@ -815,10 +866,15 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       // key.fromMe tells us who created the poll — the vote's
       // pollCreationMessageKey does NOT (it's from the voter's perspective, so
       // fromMe is always false there).
-      const cachedPoll = this.messageCache.get(sessionId)?.get(creationKey.id);
+      const cachedPoll =
+        this.messageCache.get(sessionId)?.get(creationKey.id) ??
+        this.polls().get(`${sessionId}:${creationKey.id}`);
       const pollContent = cachedPoll?.message;
       const encKey = pollContent?.messageContextInfo?.messageSecret;
-      if (!pollContent || !encKey) return; // poll not in cache — cannot decrypt
+      if (!pollContent || !encKey) {
+        console.warn(`[PollVote] poll ${creationKey.id} not stored (session=${sessionId}), vote ignored`);
+        return;
+      }
 
       const sock = this.sessions.get(sessionId);
       const meId = sock?.user?.id ? jidNormalizedUser(sock.user.id) : '';
@@ -828,8 +884,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       // Voter + creator can each be addressed by LID or phone-number (PN).
       // Per Baileys issue #2342 the winning combo for current WhatsApp is
       // creator=LID + voter=PN, so we list those first.
-      const vk = msg.key as typeof msg.key & { senderPn?: string | null };
-      const voterPn = vk.senderPn ? jidNormalizedUser(vk.senderPn) : '';
+      const vk = msg.key as typeof msg.key & { senderPn?: string | null; remoteJidAlt?: string | null };
+      const altPnVote = vk.remoteJidAlt?.endsWith('@s.whatsapp.net') ? vk.remoteJidAlt : null;
+      const voterPnRaw = vk.senderPn ?? altPnVote;
+      const voterPn = voterPnRaw ? jidNormalizedUser(voterPnRaw) : '';
       const voterLid = msg.key.remoteJid?.endsWith('@lid')
         ? jidNormalizedUser(msg.key.remoteJid)
         : '';
@@ -869,13 +927,22 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         return;
       }
 
-      const aggregated = getAggregateVotesInPollMessage(
-        { message: pollContent, pollUpdates: [{ pollUpdateMessageKey: msg.key, vote: voteMsg }] },
-        meId,
-      );
-      const selected = aggregated.filter((a) => a.voters.length > 0).map((a) => a.name);
+      // Baileys 7 compares option hashes via Uint8Array.toString(), which never
+      // matches, so every vote came back as "Unknown". Match the hashes ourselves.
+      const pollOpts: Array<{ optionName?: string | null }> =
+        pollContent.pollCreationMessage?.options ||
+        pollContent.pollCreationMessageV2?.options ||
+        pollContent.pollCreationMessageV3?.options ||
+        [];
+      const selected = (voteMsg.selectedOptions || []).map((o) => {
+        const h = Buffer.from(o as Uint8Array).toString('hex');
+        const m = pollOpts.find(
+          (op) => _pollHash('sha256').update(op.optionName || '').digest('hex') === h,
+        );
+        return m?.optionName ?? 'Unknown';
+      });
 
-      const displaySenderPn = vk.senderPn ?? null;
+      const displaySenderPn = voterPnRaw ?? null;
       const displayJid = displaySenderPn ?? msg.key.remoteJid ?? '';
 
       await this.webhookService.fire('message.received', sessionId, {

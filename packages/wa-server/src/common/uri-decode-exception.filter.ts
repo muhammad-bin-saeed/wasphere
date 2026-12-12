@@ -29,6 +29,8 @@ export class UriDecodeExceptionFilter implements ExceptionFilter {
     }
 
     // Unknown non-HTTP errors — 500
+    // Local test patch: log the hidden error
+    console.error('[WA Server] 500:', exception instanceof Error ? exception.stack : exception);
     response.status(500).json({ error: 'INTERNAL_SERVER_ERROR' });
   }
 }
